@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2012, 2024 IBM Corporation and others.
+ * Copyright (c) 2012, 2026 IBM Corporation and others.
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License 2.0
  * which accompanies this distribution, and is available at
@@ -38,16 +38,23 @@ import java.util.Properties;
 import java.util.StringTokenizer;
 import java.util.function.BiConsumer;
 
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.ServiceReference;
+import org.osgi.util.tracker.ServiceTracker;
+import org.osgi.util.tracker.ServiceTrackerCustomizer;
+
 import com.ibm.websphere.ras.Tr;
 import com.ibm.websphere.ras.TraceComponent;
 import com.ibm.websphere.ras.annotation.Sensitive;
 import com.ibm.websphere.ras.annotation.Trivial;
 import com.ibm.ws.config.xml.ConfigVariables;
 import com.ibm.ws.config.xml.LibertyVariable;
+import com.ibm.ws.config.xml.VariableResolver;
 import com.ibm.ws.config.xml.internal.ConfigComparator.DeltaType;
 import com.ibm.ws.config.xml.internal.StringUtils;
 import com.ibm.ws.config.xml.internal.XMLConfigConstants;
 import com.ibm.ws.config.xml.internal.metatype.ExtendedAttributeDefinition;
+import com.ibm.ws.config.xml.internal.vault.VaultVariableResolver;
 import com.ibm.ws.ffdc.FFDCFilter;
 import com.ibm.ws.ffdc.annotation.FFDCIgnore;
 import com.ibm.wsspi.kernel.service.location.VariableRegistry;
@@ -91,9 +98,36 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     private final List<String> fileVariableRootDirs = new ArrayList<String>();
 
     private final List<File> fsVarRootDirectoryFiles = new ArrayList<File>();
+    
+    // Pluggable variable resolvers (e.g., for Vault, AWS Secrets Manager, etc.)
+    private final List<VariableResolver> variableResolvers = new ArrayList<VariableResolver>();
+    
+    // OSGi service tracker for VariableResolver services
+    private ServiceTracker<VariableResolver, VariableResolver> resolverTracker;
+    
+    // Vault variable resolver - created directly, not via OSGi
+    private final VaultVariableResolver vaultVariableResolver;
+    
+    // Static reference to the current instance for VaultConfigService access
+    private static volatile ConfigVariableRegistry instance;
 
     public ConfigVariableRegistry(VariableRegistry registry, String[] cmdArgs, File variableCacheFile, WsLocationAdmin locationService) {
+        this(registry, cmdArgs, variableCacheFile, locationService, null);
+    }
+
+    public ConfigVariableRegistry(VariableRegistry registry, String[] cmdArgs, File variableCacheFile, WsLocationAdmin locationService, BundleContext bundleContext) {
         this.registry = registry;
+        
+        // Create vault variable resolver directly
+        this.vaultVariableResolver = new VaultVariableResolver();
+        
+        // Store static reference for VaultConfigService access
+        instance = this;
+        
+        // Set up OSGi service tracking for VariableResolver services
+        if (bundleContext != null) {
+            setupResolverTracking(bundleContext);
+        }
         String fileVariableDirString = locationService.resolveString(WsLocationConstants.SYMBOL_VARIABLE_SOURCE_DIRS);
         StringTokenizer st = new StringTokenizer(fileVariableDirString, File.pathSeparator);
         while (st.hasMoreTokens()) {
@@ -207,6 +241,51 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
                     }
                 }
             }
+        }
+    }
+    
+    /**
+     * Sets up OSGi service tracking for VariableResolver services
+     */
+    private void setupResolverTracking(BundleContext bundleContext) {
+        System.out.println("ConfigVariableRegistry: Setting up VariableResolver service tracking");
+        
+        ServiceTrackerCustomizer<VariableResolver, VariableResolver> customizer = new ServiceTrackerCustomizer<VariableResolver, VariableResolver>() {
+            @Override
+            public VariableResolver addingService(ServiceReference<VariableResolver> reference) {
+                VariableResolver resolver = bundleContext.getService(reference);
+                if (resolver != null) {
+                    addVariableResolver(resolver);
+                }
+                return resolver;
+            }
+
+            @Override
+            public void modifiedService(ServiceReference<VariableResolver> reference, VariableResolver resolver) {
+                // Nothing to do on modification
+            }
+
+            @Override
+            public void removedService(ServiceReference<VariableResolver> reference, VariableResolver resolver) {
+                if (resolver != null) {
+                    removeVariableResolver(resolver);
+                }
+                bundleContext.ungetService(reference);
+            }
+        };
+        
+        resolverTracker = new ServiceTracker<>(bundleContext, VariableResolver.class, customizer);
+        resolverTracker.open();
+        System.out.println("ConfigVariableRegistry: VariableResolver service tracker opened");
+    }
+    
+    /**
+     * Closes the resolver tracker (call on shutdown)
+     */
+    public void close() {
+        if (resolverTracker != null) {
+            resolverTracker.close();
+            resolverTracker = null;
         }
     }
 
@@ -512,8 +591,32 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
 
         String value = null;
 
-        // Try to resolve as an env variable ( resolve env.var-Name )
+        // Try vault resolver first (direct call, not via OSGi)
+        if (vaultVariableResolver != null && vaultVariableResolver.canResolve(variableName)) {
+            try {
+                value = vaultVariableResolver.resolve(variableName);
+                if (value != null) {
+                    if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                        Tr.debug(tc, "Variable '" + variableName + "' resolved by VaultVariableResolver");
+                    }
+                    // Register the resolved variable so it's cached
+                    registry.addVariable(variableName, value);
+                    return value;
+                }
+            } catch (Exception e) {
+                if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                    Tr.debug(tc, "Error resolving variable '" + variableName + "' with VaultVariableResolver", e);
+                }
+            }
+        }
 
+        // Try pluggable variable resolvers (sorted by priority)
+        value = resolveFromPluggableResolvers(variableName);
+        if (value != null) {
+            return value;
+        }
+
+        // Try to resolve as an env variable ( resolve env.var-Name )
         value = lookupVariable("env." + variableName);
 
         // Try to resolve with non-alpha characters replaced ( resolve env.var_Name )
@@ -530,6 +633,89 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
 
         return value;
 
+    }
+    
+    /**
+     * Gets the VaultVariableResolver instance for VaultConfigService to register vaults.
+     *
+     * @return The VaultVariableResolver instance, or null if not available
+     */
+    public static VaultVariableResolver getVaultVariableResolver() {
+        ConfigVariableRegistry currentInstance = instance;
+        return currentInstance != null ? currentInstance.vaultVariableResolver : null;
+    }
+    
+    /**
+     * Attempts to resolve a variable using registered pluggable resolvers.
+     *
+     * @param variableName The variable name to resolve
+     * @return The resolved value, or null if no resolver can resolve it
+     */
+    @Sensitive
+    private String resolveFromPluggableResolvers(String variableName) {
+        synchronized (variableResolvers) {
+            for (VariableResolver resolver : variableResolvers) {
+                try {
+                    if (resolver.canResolve(variableName)) {
+                        String value = resolver.resolve(variableName);
+                        if (value != null) {
+                            if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                                Tr.debug(tc, "Variable '" + variableName + "' resolved by " + resolver.getClass().getName());
+                            }
+                            // Register the resolved variable so it's cached
+                            registry.addVariable(variableName, value);
+                            return value;
+                        }
+                    }
+                } catch (Exception e) {
+                    if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                        Tr.debug(tc, "Error resolving variable '" + variableName + "' with resolver " + resolver.getClass().getName(), e);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+    
+    /**
+     * Registers a pluggable variable resolver.
+     * Resolvers are sorted by priority (higher priority first).
+     *
+     * @param resolver The variable resolver to register
+     */
+    public void addVariableResolver(VariableResolver resolver) {
+        if (resolver == null) {
+            return;
+        }
+        System.out.println("ConfigVariableRegistry: Adding variable resolver: " + resolver.getClass().getName() + " with priority " + resolver.getPriority());
+        synchronized (variableResolvers) {
+            variableResolvers.add(resolver);
+            // Sort by priority (descending)
+            variableResolvers.sort((r1, r2) -> Integer.compare(r2.getPriority(), r1.getPriority()));
+        }
+        System.out.println("ConfigVariableRegistry: Total resolvers registered: " + variableResolvers.size());
+        if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+            Tr.debug(tc, "Registered variable resolver: " + resolver.getClass().getName() + " with priority " + resolver.getPriority());
+        }
+    }
+    
+    /**
+     * Unregisters a pluggable variable resolver.
+     *
+     * @param resolver The variable resolver to unregister
+     */
+    public void removeVariableResolver(VariableResolver resolver) {
+        if (resolver == null) {
+            return;
+        }
+        System.out.println("ConfigVariableRegistry: Removing variable resolver: " + resolver.getClass().getName());
+        synchronized (variableResolvers) {
+            variableResolvers.remove(resolver);
+        }
+        System.out.println("ConfigVariableRegistry: Total resolvers registered: " + variableResolvers.size());
+        if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+            Tr.debug(tc, "Unregistered variable resolver: " + resolver.getClass().getName());
+        }
     }
 
     /*
