@@ -54,7 +54,6 @@ import com.ibm.ws.config.xml.internal.ConfigComparator.DeltaType;
 import com.ibm.ws.config.xml.internal.StringUtils;
 import com.ibm.ws.config.xml.internal.XMLConfigConstants;
 import com.ibm.ws.config.xml.internal.metatype.ExtendedAttributeDefinition;
-import com.ibm.ws.config.xml.internal.vault.VaultVariableResolver;
 import com.ibm.ws.ffdc.FFDCFilter;
 import com.ibm.ws.ffdc.annotation.FFDCIgnore;
 import com.ibm.wsspi.kernel.service.location.VariableRegistry;
@@ -105,11 +104,14 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     // OSGi service tracker for VariableResolver services
     private ServiceTracker<VariableResolver, VariableResolver> resolverTracker;
     
-    // Vault variable resolver - created directly, not via OSGi
-    private final VaultVariableResolver vaultVariableResolver;
+    // Callback to trigger configuration refresh when resolvers are added
+    private Runnable configRefreshCallback;
     
-    // Static reference to the current instance for VaultConfigService access
-    private static volatile ConfigVariableRegistry instance;
+    // Readiness tracking for variable resolvers
+    // Start as true - only set to false when an unready resolver is registered
+    private volatile boolean resolversReady = true;
+    private final Object resolverReadyLock = new Object();
+    private static final long RESOLVER_READY_TIMEOUT_MS = 30000; // 30 seconds timeout
 
     public ConfigVariableRegistry(VariableRegistry registry, String[] cmdArgs, File variableCacheFile, WsLocationAdmin locationService) {
         this(registry, cmdArgs, variableCacheFile, locationService, null);
@@ -117,12 +119,6 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
 
     public ConfigVariableRegistry(VariableRegistry registry, String[] cmdArgs, File variableCacheFile, WsLocationAdmin locationService, BundleContext bundleContext) {
         this.registry = registry;
-        
-        // Create vault variable resolver directly
-        this.vaultVariableResolver = new VaultVariableResolver();
-        
-        // Store static reference for VaultConfigService access
-        instance = this;
         
         // Set up OSGi service tracking for VariableResolver services
         if (bundleContext != null) {
@@ -588,27 +584,9 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     }
 
     public String lookupVariableFromAdditionalSources(String variableName) {
+        System.out.println("ConfigVariableRegistry: lookupVariableFromAdditionalSources called for: " + variableName);
 
         String value = null;
-
-        // Try vault resolver first (direct call, not via OSGi)
-        if (vaultVariableResolver != null && vaultVariableResolver.canResolve(variableName)) {
-            try {
-                value = vaultVariableResolver.resolve(variableName);
-                if (value != null) {
-                    if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
-                        Tr.debug(tc, "Variable '" + variableName + "' resolved by VaultVariableResolver");
-                    }
-                    // Register the resolved variable so it's cached
-                    registry.addVariable(variableName, value);
-                    return value;
-                }
-            } catch (Exception e) {
-                if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
-                    Tr.debug(tc, "Error resolving variable '" + variableName + "' with VaultVariableResolver", e);
-                }
-            }
-        }
 
         // Try pluggable variable resolvers (sorted by priority)
         value = resolveFromPluggableResolvers(variableName);
@@ -636,23 +614,22 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     }
     
     /**
-     * Gets the VaultVariableResolver instance for VaultConfigService to register vaults.
-     *
-     * @return The VaultVariableResolver instance, or null if not available
-     */
-    public static VaultVariableResolver getVaultVariableResolver() {
-        ConfigVariableRegistry currentInstance = instance;
-        return currentInstance != null ? currentInstance.vaultVariableResolver : null;
-    }
-    
-    /**
      * Attempts to resolve a variable using registered pluggable resolvers.
+     * This method will wait for resolvers to be ready before attempting resolution.
      *
      * @param variableName The variable name to resolve
      * @return The resolved value, or null if no resolver can resolve it
      */
     @Sensitive
     private String resolveFromPluggableResolvers(String variableName) {
+        System.out.println("ConfigVariableRegistry: resolveFromPluggableResolvers called for: " + variableName + " (resolvers count: " + variableResolvers.size() + ")");
+        
+        // Wait for resolvers to be ready before attempting resolution
+        // BUT only if we have resolvers that are not yet ready
+        if (!resolversReady && hasUnreadyResolvers()) {
+            waitForResolversReady();
+        }
+        
         synchronized (variableResolvers) {
             for (VariableResolver resolver : variableResolvers) {
                 try {
@@ -678,6 +655,96 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     }
     
     /**
+     * Checks if there are any resolvers that are not yet ready.
+     *
+     * @return true if there are unready resolvers, false otherwise
+     */
+    private boolean hasUnreadyResolvers() {
+        synchronized (variableResolvers) {
+            if (variableResolvers.isEmpty()) {
+                return false; // No resolvers means nothing to wait for
+            }
+            for (VariableResolver resolver : variableResolvers) {
+                if (!resolver.isReady()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    
+    /**
+     * Waits for variable resolvers to be ready.
+     * This method blocks until either resolvers are marked as ready or a timeout occurs.
+     */
+    private void waitForResolversReady() {
+        synchronized (resolverReadyLock) {
+            if (resolversReady) {
+                return; // Already ready
+            }
+            
+            System.out.println("ConfigVariableRegistry: Waiting for variable resolvers to be ready...");
+            if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                Tr.debug(tc, "Waiting for variable resolvers to be ready");
+            }
+            
+            long startTime = System.currentTimeMillis();
+            long remainingTime = RESOLVER_READY_TIMEOUT_MS;
+            
+            while (!resolversReady && remainingTime > 0) {
+                try {
+                    resolverReadyLock.wait(remainingTime);
+                    remainingTime = RESOLVER_READY_TIMEOUT_MS - (System.currentTimeMillis() - startTime);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                        Tr.debug(tc, "Interrupted while waiting for resolvers to be ready");
+                    }
+                    break;
+                }
+            }
+            
+            if (!resolversReady) {
+                System.out.println("ConfigVariableRegistry: Timeout waiting for resolvers - proceeding anyway");
+                if (TraceComponent.isAnyTracingEnabled() && tc.isWarningEnabled()) {
+                    Tr.warning(tc, "Timeout waiting for variable resolvers to be ready after " + RESOLVER_READY_TIMEOUT_MS + "ms");
+                }
+            } else {
+                System.out.println("ConfigVariableRegistry: Variable resolvers are now ready");
+                if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                    Tr.debug(tc, "Variable resolvers are ready");
+                }
+            }
+        }
+    }
+    
+    /**
+     * Marks variable resolvers as ready, allowing variable resolution to proceed.
+     * This should be called after all expected resolvers have been registered and initialized.
+     */
+    public void markResolversReady() {
+        synchronized (resolverReadyLock) {
+            if (!resolversReady) {
+                System.out.println("ConfigVariableRegistry: Marking variable resolvers as ready");
+                if (TraceComponent.isAnyTracingEnabled() && tc.isInfoEnabled()) {
+                    Tr.info(tc, "Variable resolvers marked as ready");
+                }
+                resolversReady = true;
+                resolverReadyLock.notifyAll();
+            }
+        }
+    }
+    
+    /**
+     * Checks if variable resolvers are ready.
+     *
+     * @return true if resolvers are ready, false otherwise
+     */
+    public boolean areResolversReady() {
+        return resolversReady;
+    }
+    
+    /**
      * Registers a pluggable variable resolver.
      * Resolvers are sorted by priority (higher priority first).
      *
@@ -697,6 +764,75 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
         if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
             Tr.debug(tc, "Registered variable resolver: " + resolver.getClass().getName() + " with priority " + resolver.getPriority());
         }
+        
+        // Set up ready callback for the resolver
+        resolver.setReadyCallback(() -> {
+            checkAllResolversReady();
+        });
+        
+        // Check if this resolver is already ready
+        if (resolver.isReady()) {
+            System.out.println("ConfigVariableRegistry: Resolver " + resolver.getClass().getName() + " is already ready");
+            // Resolver is ready, no need to change resolversReady state
+        } else {
+            System.out.println("ConfigVariableRegistry: Resolver " + resolver.getClass().getName() + " is not yet ready");
+            // Mark that we have unready resolvers - this will cause waiting
+            synchronized (resolverReadyLock) {
+                resolversReady = false;
+                System.out.println("ConfigVariableRegistry: Marked resolversReady = false due to unready resolver");
+            }
+        }
+        
+        // Clear the variable cache so that variables will be re-resolved with the new resolver
+        System.out.println("ConfigVariableRegistry: Clearing variable cache to force re-resolution");
+        clearVariableCache();
+        
+        // Pass the refresh callback to the resolver so it can trigger refresh at the right time
+        // (e.g., after vault clients are registered)
+        if (configRefreshCallback != null) {
+            try {
+                // Use reflection to check if resolver has setConfigRefreshCallback method
+                java.lang.reflect.Method method = resolver.getClass().getMethod("setConfigRefreshCallback", Runnable.class);
+                method.invoke(resolver, configRefreshCallback);
+                System.out.println("ConfigVariableRegistry: Passed refresh callback to resolver");
+            } catch (Exception e) {
+                // Resolver doesn't support callback - trigger refresh immediately (old behavior)
+                System.out.println("ConfigVariableRegistry: Triggering configuration refresh after resolver registration");
+                configRefreshCallback.run();
+            }
+        }
+    }
+    
+    /**
+     * Checks if all registered resolvers are ready and marks the registry as ready if so.
+     */
+    private void checkAllResolversReady() {
+        synchronized (variableResolvers) {
+            boolean allReady = true;
+            for (VariableResolver resolver : variableResolvers) {
+                if (!resolver.isReady()) {
+                    allReady = false;
+                    System.out.println("ConfigVariableRegistry: Resolver " + resolver.getClass().getName() + " is not ready yet");
+                    break;
+                }
+            }
+            
+            if (allReady && !variableResolvers.isEmpty()) {
+                System.out.println("ConfigVariableRegistry: All resolvers are ready!");
+                markResolversReady();
+            }
+        }
+    }
+    
+    /**
+     * Sets a callback to be invoked when a variable resolver is added.
+     * This allows the configuration system to refresh and re-evaluate variables
+     * that may now be resolvable by the new resolver.
+     *
+     * @param callback The callback to invoke when a resolver is added
+     */
+    public void setConfigRefreshCallback(Runnable callback) {
+        this.configRefreshCallback = callback;
     }
     
     /**

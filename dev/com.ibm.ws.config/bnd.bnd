@@ -55,8 +55,7 @@ Service-Component=com.ibm.ws.config.schemagen.internal; \
 com.ibm.ws.config.xml.internal.ConfigIntrospection, \
 com.ibm.ws.config.xml.internal.ServerXMLConfigurationMBeanImpl, \
 com.ibm.ws.config.schemagen.internal.ServerSchemaGeneratorImpl, \
-com.ibm.ws.config.featuregen.internal.FeatureListMBeanImpl, \
-com.ibm.ws.config.xml.internal.vault.VaultConfigService
+com.ibm.ws.config.featuregen.internal.FeatureListMBeanImpl
 
 -includeresource: \
     OSGI-INF/permissions.perm=resources/permissions.perm, \

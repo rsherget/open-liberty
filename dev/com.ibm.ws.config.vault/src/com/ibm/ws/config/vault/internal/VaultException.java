@@ -10,7 +10,7 @@
  * Contributors:
  *     IBM Corporation - initial API and implementation
  *******************************************************************************/
-package com.ibm.ws.config.xml.internal.vault;
+package com.ibm.ws.config.vault.internal;
 
 /**
  * Exception thrown when Vault operations fail.

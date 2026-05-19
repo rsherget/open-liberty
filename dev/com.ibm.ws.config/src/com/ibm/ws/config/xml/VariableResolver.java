@@ -61,11 +61,33 @@ public interface VariableResolver {
     /**
      * Returns the priority of this resolver. Resolvers with higher priority are called first.
      * Default priority is 0.
-     * 
+     *
      * @return The priority value (higher values = higher priority)
      */
     default int getPriority() {
         return 0;
+    }
+    
+    /**
+     * Indicates whether this resolver is ready to resolve variables.
+     * If a resolver returns false, variable resolution may be paused until the resolver becomes ready.
+     * Default implementation returns true (always ready).
+     *
+     * @return true if the resolver is ready to resolve variables, false otherwise
+     */
+    default boolean isReady() {
+        return true;
+    }
+    
+    /**
+     * Sets a callback to be invoked when this resolver becomes ready.
+     * This allows the resolver to notify the configuration system when it's ready to resolve variables.
+     * Default implementation does nothing.
+     *
+     * @param readyCallback The callback to invoke when the resolver is ready
+     */
+    default void setReadyCallback(Runnable readyCallback) {
+        // Default: do nothing
     }
 }
 

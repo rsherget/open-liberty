@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2013, 2024 IBM Corporation and others.
+ * Copyright (c) 2013, 2026 IBM Corporation and others.
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License 2.0
  * which accompanies this distribution, and is available at
@@ -107,7 +107,7 @@ class SystemConfiguration implements CheckpointHook {
 
         ServiceReference<LibertyProcess> procRef = bc.getServiceReference(LibertyProcess.class);
         LibertyProcess libertyProcess = bc.getService(procRef);
-        ConfigVariableRegistry variableRegistry = new ConfigVariableRegistry(variableRegistryService, libertyProcess.getArgs(), bc.getDataFile("variableCacheData"), locationService);
+        ConfigVariableRegistry variableRegistry = new ConfigVariableRegistry(variableRegistryService, libertyProcess.getArgs(), bc.getDataFile("variableCacheData"), locationService, bc);
 
         MetaTypeRegistry metatypeRegistry = metatypeRegistryTracker.getService();
 
@@ -133,6 +133,15 @@ class SystemConfiguration implements CheckpointHook {
         bundleProcessor = new BundleProcessor(bc, this, locationService, configUpdater, changeHandler, validator, configRetriever);
 
         this.configRefresher = new ConfigRefresher(bc, changeHandler, serverXMLConfig, variableRegistry);
+        
+        // Set up callback so that when variable resolvers are registered, we refresh variables
+        // This allows newly resolvable variables to be re-evaluated
+        variableRegistry.setConfigRefreshCallback(() -> {
+            System.out.println("SystemConfiguration: Variable refresh triggered by variable resolver registration");
+            // Trigger a variable refresh to re-evaluate all variables
+            // Use an empty delta map to force re-evaluation of all variables
+            configRefresher.variableRefresh(new java.util.HashMap<>());
+        });
 
         extendedMetatypeManager.init();
 

@@ -10,7 +10,7 @@
  * Contributors:
  *     IBM Corporation - initial API and implementation
  *******************************************************************************/
-package com.ibm.ws.config.xml.internal.vault;
+package com.ibm.ws.config.vault.internal;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -128,6 +128,7 @@ public class VaultClient {
 
     /**
      * Creates an HTTP connection with appropriate headers.
+     * Enables HTTP keep-alive for connection reuse.
      */
     private HttpURLConnection createConnection(String urlString, String method) throws IOException {
         URL url = new URL(urlString);
@@ -141,6 +142,8 @@ public class VaultClient {
             conn.setRequestProperty("X-Vault-Namespace", namespace);
         }
         conn.setRequestProperty("Accept", "application/json");
+        // Enable HTTP keep-alive for connection reuse (reduces TCP handshake overhead)
+        conn.setRequestProperty("Connection", "keep-alive");
 
         return conn;
     }
