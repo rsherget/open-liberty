@@ -1,0 +1,34 @@
+#*******************************************************************************
+# Copyright (c) 2026 IBM Corporation and others.
+# All rights reserved. This program and the accompanying materials
+# are made available under the terms of the Eclipse Public License 2.0
+# which accompanies this distribution, and is available at
+# http://www.eclipse.org/legal/epl-2.0/
+#
+# SPDX-License-Identifier: EPL-2.0
+#
+# Contributors:
+#     IBM Corporation - initial API and implementation
+#*******************************************************************************
+-include= ~../cnf/resources/bnd/bundle.props
+bVersion=1.0
+
+Bundle-Name: HashiCorp Vault Library
+Bundle-Description: Plain Java library for HashiCorp Vault integration, loaded via BELLS; version=${bVersion}
+Bundle-SymbolicName: com.ibm.ws.vault
+
+Export-Package: \
+  com.ibm.ws.vault;version=${bVersion}, \
+  com.ibm.ws.vault.auth;version=${bVersion}
+
+# Include META-INF/services for BELLS discovery
+Include-Resource: \
+  META-INF/services=resources/META-INF/services
+
+-buildpath: \
+  com.ibm.ws.crypto.passwordutil;version=latest, \
+  com.ibm.ws.org.osgi.annotation.versioning;version=latest
+
+-testpath: \
+  ../build.sharedResources/lib/junit/old/junit.jar;version=file, \
+  com.ibm.ws.junit.extensions;version=latest

@@ -244,8 +244,6 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
      * Sets up OSGi service tracking for VariableResolver services
      */
     private void setupResolverTracking(BundleContext bundleContext) {
-        System.out.println("ConfigVariableRegistry: Setting up VariableResolver service tracking");
-        
         ServiceTrackerCustomizer<VariableResolver, VariableResolver> customizer = new ServiceTrackerCustomizer<VariableResolver, VariableResolver>() {
             @Override
             public VariableResolver addingService(ServiceReference<VariableResolver> reference) {
@@ -272,7 +270,6 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
         
         resolverTracker = new ServiceTracker<>(bundleContext, VariableResolver.class, customizer);
         resolverTracker.open();
-        System.out.println("ConfigVariableRegistry: VariableResolver service tracker opened");
     }
     
     /**
@@ -584,7 +581,6 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     }
 
     public String lookupVariableFromAdditionalSources(String variableName) {
-        System.out.println("ConfigVariableRegistry: lookupVariableFromAdditionalSources called for: " + variableName);
 
         String value = null;
 
@@ -622,7 +618,6 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
      */
     @Sensitive
     private String resolveFromPluggableResolvers(String variableName) {
-        System.out.println("ConfigVariableRegistry: resolveFromPluggableResolvers called for: " + variableName + " (resolvers count: " + variableResolvers.size() + ")");
         
         // Wait for resolvers to be ready before attempting resolution
         // BUT only if we have resolvers that are not yet ready
