@@ -650,8 +650,15 @@ public class PasswordUtil {
             // decode password with specified crypto algorithm
             String decoded_string = null;
             if (encoded_string.length() > 0) {
-                // convert viewable string to encrypted password byte[]
-                byte[] encrypted_bytes = convert_viewable_to_bytes(encoded_string);
+                // Vault references are plain UTF-8 strings (e.g. "vaultId/path/to/secret.key"),
+                // not base64-encoded. Skip the base64 decode step for the vault algorithm to
+                // avoid CWWKS1859E (base64 decode failure) on every {vault} reference.
+                final byte[] encrypted_bytes;
+                if ("vault".equalsIgnoreCase(crypto_algorithm)) {
+                    encrypted_bytes = convert_to_bytes(encoded_string);
+                } else {
+                    encrypted_bytes = convert_viewable_to_bytes(encoded_string);
+                }
                 logger.logp(Level.FINEST, PasswordUtil.class.getName(), "decode_password", "byte array before decoding\n" + PasswordHashGenerator.hexDump(encrypted_bytes));
 
                 if (encrypted_bytes == null) {
