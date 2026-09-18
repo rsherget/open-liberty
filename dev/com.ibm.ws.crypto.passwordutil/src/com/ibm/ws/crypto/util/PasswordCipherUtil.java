@@ -58,6 +58,7 @@ import com.ibm.ws.crypto.util.custom.CustomUtils;
 import com.ibm.wsspi.kernel.service.utils.AtomicServiceReference;
 import com.ibm.wsspi.security.crypto.CustomPasswordEncryption;
 import com.ibm.wsspi.security.crypto.EncryptedInfo;
+import com.ibm.wsspi.security.crypto.VaultPasswordEncryptionFactory;
 
 /**
  * Utility class for password enciphering and deciphering.
@@ -74,6 +75,7 @@ public class PasswordCipherUtil {
 
     private static final String CUSTOM = "custom";
     private static final String CUSTOM_COLON = "custom:";
+    private static final String VAULT = "vault";
     private static final String XOR = "xor";
     private static final String AES = "aes";
     private static final String AES_128 = "aes-128";
@@ -82,13 +84,18 @@ public class PasswordCipherUtil {
 
     private static final byte XOR_MASK = 0x5F;
 
-    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_DEFAULT = new String[] { XOR, AES, AES_128, AES_256, HASH };
-    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_CUSTOM = new String[] { XOR, AES, HASH, CUSTOM };
+    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_DEFAULT         = new String[] { XOR, AES, AES_128, AES_256, HASH };
+    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_CUSTOM          = new String[] { XOR, AES, HASH, CUSTOM };
+    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_VAULT           = new String[] { XOR, AES, HASH, VAULT };
+    private static final String[] SUPPORTED_CRYPTO_ALGORITHMS_CUSTOM_AND_VAULT = new String[] { XOR, AES, HASH, CUSTOM, VAULT };
     private static String[] SUPPORTED_CRYPTO_ALGORITHMS = SUPPORTED_CRYPTO_ALGORITHMS_DEFAULT;
     private static String[] SUPPORTED_HASH_ALGORITHMS = new String[] { HASH };
 
     static final String KEY_ENCRYPTION_SERVICE = "customPasswordEncryption";
     private static AtomicServiceReference<CustomPasswordEncryption> customPasswordEncryption = new AtomicServiceReference<CustomPasswordEncryption>(KEY_ENCRYPTION_SERVICE);
+
+    static final String KEY_VAULT_ENCRYPTION_SERVICE = "vaultPasswordEncryption";
+    private static AtomicServiceReference<VaultPasswordEncryptionFactory> vaultPasswordEncryption = new AtomicServiceReference<VaultPasswordEncryptionFactory>(KEY_VAULT_ENCRYPTION_SERVICE);
 
     private static CustomPasswordEncryption cpeImpl = null;
     private static List<CustomManifest> cms = null;
@@ -145,9 +152,20 @@ public class PasswordCipherUtil {
     }
 
     protected void initializeCustomEncryption() {
-        if (customPasswordEncryption.getService() != null) {
+        boolean hasCustom = customPasswordEncryption.getService() != null;
+        VaultPasswordEncryptionFactory vaultFactory = vaultPasswordEncryption.getService();
+        boolean hasVault  = vaultFactory != null && vaultFactory.isVaultProviderAvailable();
+
+        if (hasCustom) {
             logger.log(Level.INFO, "PASSWORDUTIL_CUSTOM_SERVICE_STARTED", customPasswordEncryption.getService().getClass().getName());
+        }
+
+        if (hasCustom && hasVault) {
+            SUPPORTED_CRYPTO_ALGORITHMS = SUPPORTED_CRYPTO_ALGORITHMS_CUSTOM_AND_VAULT;
+        } else if (hasCustom) {
             SUPPORTED_CRYPTO_ALGORITHMS = SUPPORTED_CRYPTO_ALGORITHMS_CUSTOM;
+        } else if (hasVault) {
+            SUPPORTED_CRYPTO_ALGORITHMS = SUPPORTED_CRYPTO_ALGORITHMS_VAULT;
         } else {
             // The stopped message is logged in unsetCustomPasswordEncryption method in order to log the class name.
             SUPPORTED_CRYPTO_ALGORITHMS = SUPPORTED_CRYPTO_ALGORITHMS_DEFAULT;
@@ -160,6 +178,7 @@ public class PasswordCipherUtil {
             logger.fine("activate : customPasswordEncryption : " + customPasswordEncryption);
         }
         customPasswordEncryption.activate(cc);
+        vaultPasswordEncryption.activate(cc);
     }
 
     @Deactivate
@@ -168,6 +187,7 @@ public class PasswordCipherUtil {
             logger.fine("deactivate : customPasswordEncryption : " + customPasswordEncryption);
         }
         customPasswordEncryption.deactivate(cc);
+        vaultPasswordEncryption.deactivate(cc);
     }
 
     @Reference(service = CustomPasswordEncryption.class,
@@ -191,6 +211,27 @@ public class PasswordCipherUtil {
             logger.log(Level.INFO, "PASSWORDUTIL_CUSTOM_SERVICE_STOPPED", customPasswordEncryption.getService().getClass().getName());
         }
         customPasswordEncryption.unsetReference(reference);
+        initializeCustomEncryption();
+    }
+
+    @Reference(service = VaultPasswordEncryptionFactory.class,
+               policy = ReferencePolicy.DYNAMIC,
+               cardinality = ReferenceCardinality.OPTIONAL,
+               policyOption = ReferencePolicyOption.GREEDY,
+               name = KEY_VAULT_ENCRYPTION_SERVICE)
+    protected void setVaultPasswordEncryption(ServiceReference<VaultPasswordEncryptionFactory> reference) {
+        if (logger.isLoggable(Level.FINE)) {
+            logger.fine("setVaultPasswordEncryption : vaultPasswordEncryption : " + vaultPasswordEncryption);
+        }
+        vaultPasswordEncryption.setReference(reference);
+        initializeCustomEncryption();
+    }
+
+    protected void unsetVaultPasswordEncryption(ServiceReference<VaultPasswordEncryptionFactory> reference) {
+        if (logger.isLoggable(Level.FINE)) {
+            logger.fine("unsetVaultPasswordEncryption : vaultPasswordEncryption : " + vaultPasswordEncryption);
+        }
+        vaultPasswordEncryption.unsetReference(reference);
         initializeCustomEncryption();
     }
 
@@ -237,6 +278,28 @@ public class PasswordCipherUtil {
                     decrypted_bytes = cpe.decrypt(new EncryptedInfo(encrypted_bytes, keyAlias));
                     if (logger.isLoggable(Level.FINE))
                         logger.fine("Successfully decrypted password using custom encryption plug point.");
+                } catch (Exception e) {
+                    logger.logp(Level.SEVERE, PasswordCipherUtil.class.getName(), "decipher", "PASSWORDUTIL_CUSTOM_DECRYPTION_ERROR", e);
+                    throw (InvalidPasswordCipherException) new InvalidPasswordCipherException(e.getMessage()).initCause(e);
+                }
+            } else {
+                logger.logp(Level.SEVERE, PasswordCipherUtil.class.getName(), "decipher", "PASSWORDUTIL_CUSTOM_SERVICE_DOES_NOT_EXIST");
+                throw new UnsupportedCryptoAlgorithmException();
+            }
+        } else if (VAULT.equalsIgnoreCase(crypto_algorithm)) {
+            // The vault reference payload (e.g. "vaultId/path/to/secret.key") is a plain UTF-8
+            // string — NOT base64-encoded. PasswordUtil.decode_password() passes the raw UTF-8
+            // bytes directly here, skipping the base64 decode step used for all other algorithms.
+            // Gate only on the factory being present — VaultPasswordEncryptionFactory uses a
+            // MANDATORY VaultProvider reference, so SCR guarantees a provider is wired before
+            // the factory registers. Calling isVaultProviderAvailable() here is redundant and
+            // caused false negatives when the inner provider was wired but had no clients yet.
+            VaultPasswordEncryptionFactory vpf = vaultPasswordEncryption.getService();
+            if (vpf != null) {
+                try {
+                    decrypted_bytes = vpf.decrypt(new EncryptedInfo(encrypted_bytes, null));
+                    if (logger.isLoggable(Level.FINE))
+                        logger.fine("Successfully resolved vault password reference.");
                 } catch (Exception e) {
                     logger.logp(Level.SEVERE, PasswordCipherUtil.class.getName(), "decipher", "PASSWORDUTIL_CUSTOM_DECRYPTION_ERROR", e);
                     throw (InvalidPasswordCipherException) new InvalidPasswordCipherException(e.getMessage()).initCause(e);
