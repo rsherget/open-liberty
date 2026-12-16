@@ -51,6 +51,15 @@ public interface ExtendedConfiguration extends Configuration {
 
     public boolean isInOverridesFile();
 
+    /**
+     * Marks the configuration as transient. A transient configuration is held in memory only
+     * and is never written to the configuration store, because it contains a value (such as a
+     * secret from a {@code ${vault::...}} variable) that must not reach the disk.
+     */
+    public void setTransient(boolean isTransient);
+
+    public boolean isTransient();
+
     public Set<String> getUniqueVariables();
 
     /**

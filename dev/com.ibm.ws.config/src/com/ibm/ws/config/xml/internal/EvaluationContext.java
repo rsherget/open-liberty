@@ -42,6 +42,7 @@ class EvaluationContext {
     private final Map<String, Object> cache = new HashMap<String, Object>();
     private final Set<String> processed = new HashSet<String>();
     private Map<String, Object> variables;
+    private Map<String, String> vaultValues;
     private Map<String, ExtendedAttributeDefinition> attributeMap;
 
     // associated with a particular attribute
@@ -186,6 +187,39 @@ class EvaluationContext {
         return cache.containsKey(variableName);
     }
 
+    /**
+     * Records that a vault variable was resolved during this evaluation, so the
+     * resulting configuration must never be written to disk.
+     */
+    protected void setUsesVaultVariable() {
+        result.setUsesVaultVariable(true);
+    }
+
+    /**
+     * Returns a placeholder for a resolved vault value. Secrets are kept out of the
+     * string being resolved so that a secret containing {@code ${...}} is not itself
+     * treated as a variable reference. {@link #substituteVault} puts the values back.
+     */
+    @Sensitive
+    protected String vaultPlaceholder(@Sensitive String value) {
+        if (vaultValues == null) {
+            vaultValues = new HashMap<String, String>();
+        }
+        String placeholder = "\u0000vault" + vaultValues.size() + "\u0000";
+        vaultValues.put(placeholder, value);
+        return placeholder;
+    }
+
+    @Sensitive
+    protected String substituteVault(@Sensitive String value) {
+        if (vaultValues != null) {
+            for (Map.Entry<String, String> entry : vaultValues.entrySet()) {
+                value = value.replace(entry.getKey(), entry.getValue());
+            }
+        }
+        return value;
+    }
+
     protected void addDefinedVariable(String variableName, @Sensitive Object variableValue) {
         if (variables == null) {
             variables = new HashMap<String, Object>();
@@ -237,6 +271,6 @@ class EvaluationContext {
     @Trivial
     public String resolveString(String value, boolean ignoreWarnings) throws ConfigEvaluatorException {
         value = variableEvaluator.resolveVariables(value, this, ignoreWarnings);
-        return value;
+        return substituteVault(value);
     }
 }

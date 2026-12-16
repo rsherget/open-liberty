@@ -35,11 +35,13 @@ import com.ibm.ws.config.admin.ConfigID;
 import com.ibm.ws.config.admin.ConfigurationDictionary;
 import com.ibm.ws.config.admin.ExtendedConfiguration;
 import com.ibm.ws.config.admin.SystemConfigSupport;
+import com.ibm.ws.config.xml.LibertyVariable;
 import com.ibm.ws.config.xml.internal.ConfigEvaluator.EvaluationResult;
 import com.ibm.ws.config.xml.internal.ConfigEvaluator.UnresolvedPidType;
 import com.ibm.ws.config.xml.internal.MetaTypeRegistry.RegistryEntry;
 import com.ibm.ws.config.xml.internal.metatype.ExtendedAttributeDefinition;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariableRegistry;
+import com.ibm.ws.config.xml.internal.variables.VaultVariableSupport;
 import com.ibm.ws.ffdc.annotation.FFDCIgnore;
 import com.ibm.wsspi.kernel.service.utils.OnErrorUtil.OnError;
 
@@ -56,6 +58,23 @@ class ConfigUpdater {
     private final ExtendedMetatypeManager extendedMetatypeManager;
 
     private final Set<UnresolvedPidType> unresolvedReferences = new HashSet<UnresolvedPidType>();
+
+    // elements held back because a vault variable is not available yet, used to log once per element.
+    // Keyed by node name and id rather than ConfigID: the same element has a different ConfigID before
+    // and after its metatype is registered, and would otherwise be logged once for each.
+    private final Set<String> heldBack = new HashSet<String>();
+
+    // PID -> keys (see heldBackKey) of the elements of that PID that refer to a vault variable that is
+    // not available. While a PID has an entry here, every other element of the PID is held back too.
+    private final Map<String, Set<String>> unavailableByPid = new HashMap<String, Set<String>>();
+
+    // PID -> key -> element, for elements that are held back only so that their PID is applied as a unit.
+    // The variable that releases them is not one that they use, so they are not part of the refresh that
+    // the provider asks for and must be remembered here.
+    private final Map<String, Map<String, ConfigurationInfo>> heldForCohesion = new HashMap<String, Map<String, ConfigurationInfo>>();
+
+    // true while the server is evaluating all of its configuration for the first time
+    private volatile boolean startingUp;
 
     private final MetaTypeRegistry metatypeRegistry;
 
@@ -84,6 +103,10 @@ class ConfigUpdater {
 
     }
 
+    void setStartingUp(boolean startingUp) {
+        this.startingUp = startingUp;
+    }
+
     @Trivial
     public Collection<ConfigurationInfo> update(boolean encourageUpdates, Collection<ConfigurationInfo> updatedConfigurations) throws ConfigUpdateException {
         // Clear out unresolved references before updating. This desperately needs a redesign.
@@ -104,50 +127,197 @@ class ConfigUpdater {
      * @throws ConfigUpdateException
      *
      */
-    @FFDCIgnore({ AttributeValidationException.class, ConfigUpdateException.class, ConfigEvaluatorException.class })
     private Collection<ConfigurationInfo> update(Collection<ConfigurationInfo> updatedConfigurations, boolean failOnError, boolean encourageUpdates) throws ConfigUpdateException {
         Collection<ConfigurationInfo> retVal = new ArrayList<ConfigurationInfo>();
+
+        // Decide first which PIDs have an element that cannot be applied yet, so that the other
+        // elements of the PID are held back no matter where they come in the batch.
+        Map<String, LibertyVariable> xmlVariables = xmlVariables();
         for (ConfigurationInfo info : updatedConfigurations) {
-            try {
-                updateConfiguration(info, retVal, encourageUpdates);
-            } catch (ConfigUpdateException e) {
-                String nodeName = getNodeNameForExceptions(info.configElement);
-
-                if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
-                    Tr.debug(tc, "update(). Exception while trying to update " + nodeName + " configuration on disk. Exception message = " + e.getMessage());
-                }
-
-                if (failOnError) {
-                    throw e;
-                } else {
-                    configEvaluator.issueError("error.config.update.exception", new Object[] { nodeName, e.getMessage(), info.configElement.getId() });
-                    warnIfOldConfigExists(info, nodeName);
-                }
-            } catch (AttributeValidationException e) {
-                String nodeName = getNodeNameForExceptions(info.configElement);
-                if (failOnError) {
-                    throw new ConfigUpdateException(e);
-                } else {
-                    configEvaluator.issueError("error.attribute.validation.exception",
-                                               new Object[] { nodeName, e.getAttributeDefintion().getID(), e.getValue(), e.getMessage() });
-                    warnIfOldConfigExists(info, nodeName);
-                }
-            } catch (ConfigEvaluatorException e) {
-                String nodeName = getNodeNameForExceptions(info.configElement);
-                if (failOnError) {
-                    throw new ConfigUpdateException(e);
-                } else {
-                    configEvaluator.issueError("error.config.update.exception", new Object[] { nodeName, e.getMessage(), info.configElement.getId() });
-                    warnIfOldConfigExists(info, nodeName);
-                }
-            }
+            trackUnavailable(info, xmlVariables);
         }
+
+        for (ConfigurationInfo info : updatedConfigurations) {
+            if (holdForCohesion(info)) {
+                continue;
+            }
+            updateOne(info, retVal, failOnError, encourageUpdates);
+        }
+
+        // The elements that were waiting for their PID are applied once nothing in the PID is unavailable
+        for (ConfigurationInfo info : releaseCohesionHeld()) {
+            updateOne(info, retVal, failOnError, encourageUpdates);
+        }
+
         if (!ranUpdateRetry) {
             retryFailedUpdate(failOnError);
         }
         ranUpdateRetry = false;
         return retVal;
 
+    }
+
+    @FFDCIgnore({ AttributeValidationException.class, ConfigUpdateException.class, ConfigEvaluatorException.class })
+    private void updateOne(ConfigurationInfo info, Collection<ConfigurationInfo> retVal, boolean failOnError, boolean encourageUpdates) throws ConfigUpdateException {
+        try {
+            updateConfiguration(info, retVal, encourageUpdates);
+        } catch (ConfigUpdateException e) {
+            String nodeName = getNodeNameForExceptions(info.configElement);
+
+            if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
+                Tr.debug(tc, "update(). Exception while trying to update " + nodeName + " configuration on disk. Exception message = " + e.getMessage());
+            }
+
+            if (failOnError) {
+                throw e;
+            } else {
+                configEvaluator.issueError("error.config.update.exception", new Object[] { nodeName, e.getMessage(), info.configElement.getId() });
+                warnIfOldConfigExists(info, nodeName);
+            }
+        } catch (AttributeValidationException e) {
+            String nodeName = getNodeNameForExceptions(info.configElement);
+            if (failOnError) {
+                throw new ConfigUpdateException(e);
+            } else {
+                configEvaluator.issueError("error.attribute.validation.exception",
+                                           new Object[] { nodeName, e.getAttributeDefintion().getID(), e.getValue(), e.getMessage() });
+                warnIfOldConfigExists(info, nodeName);
+            }
+        } catch (ConfigEvaluatorException e) {
+            String nodeName = getNodeNameForExceptions(info.configElement);
+            if (failOnError) {
+                throw new ConfigUpdateException(e);
+            } else {
+                configEvaluator.issueError("error.config.update.exception", new Object[] { nodeName, e.getMessage(), info.configElement.getId() });
+                warnIfOldConfigExists(info, nodeName);
+            }
+        }
+    }
+
+    /**
+     * Records whether the element refers to a vault variable that is not available, under its
+     * PID. This is what holds back the rest of the PID. It also clears the record once the element
+     * can be applied or has been deleted.
+     */
+    private void trackUnavailable(ConfigurationInfo info, Map<String, LibertyVariable> xmlVariables) {
+        if (info.registryEntry == null) {
+            return;
+        }
+        String pid = info.registryEntry.getPid();
+        String key = heldBackKey(info.configElement);
+        if (!info.deleted && refersToUnavailableVariable(info.configElement, xmlVariables)) {
+            Set<String> keys = unavailableByPid.get(pid);
+            if (keys == null) {
+                keys = new HashSet<String>();
+                unavailableByPid.put(pid, keys);
+            }
+            keys.add(key);
+        } else {
+            clearUnavailable(pid, key);
+        }
+    }
+
+    private void clearUnavailable(String pid, String key) {
+        Set<String> keys = unavailableByPid.get(pid);
+        if (keys != null) {
+            keys.remove(key);
+            if (keys.isEmpty()) {
+                unavailableByPid.remove(pid);
+            }
+        }
+    }
+
+    /**
+     * True if the element, directly or through a variable, refers to a vault variable that no
+     * provider can supply yet. Asking also lets the provider learn the name.
+     */
+    private boolean refersToUnavailableVariable(ConfigElement element, Map<String, LibertyVariable> xmlVariables) {
+        VaultVariableSupport support = variableRegistry.getVaultVariableSupport();
+        if (support == null) {
+            return false;
+        }
+        boolean unavailable = false;
+        for (String name : BaseConfiguration.vaultNamesUsedBy(element, xmlVariables)) {
+            // every name is asked about, not only up to the first unavailable one
+            if (!support.isAvailable(name)) {
+                unavailable = true;
+            }
+        }
+        return unavailable;
+    }
+
+    /** The variables that are defined in XML configuration, with server.xml taking precedence over defaults. */
+    private Map<String, LibertyVariable> xmlVariables() {
+        Map<String, LibertyVariable> variables = new HashMap<String, LibertyVariable>(variableRegistry.getDefaultConfigVariables());
+        variables.putAll(variableRegistry.getConfigVariables());
+        return variables;
+    }
+
+    /**
+     * Holds back an element that has nothing to do with the unavailable variable, because another
+     * element of its PID is waiting for it. The PID is applied as a unit.
+     *
+     * @return true if the element was held back
+     */
+    private boolean holdForCohesion(ConfigurationInfo info) throws ConfigUpdateException {
+        if (info.registryEntry == null) {
+            return false;
+        }
+        String pid = info.registryEntry.getPid();
+        Set<String> unavailable = unavailableByPid.get(pid);
+        String key = heldBackKey(info.configElement);
+        if (info.deleted || unavailable == null || unavailable.contains(key)) {
+            // Deleted, nothing to wait for, or this is the element that waits and it is held back when evaluated.
+            Map<String, ConfigurationInfo> waiting = heldForCohesion.get(pid);
+            if (waiting != null) {
+                waiting.remove(key);
+            }
+            return false;
+        }
+
+        Map<String, ConfigurationInfo> waiting = heldForCohesion.get(pid);
+        if (waiting == null) {
+            waiting = new HashMap<String, ConfigurationInfo>();
+            heldForCohesion.put(pid, waiting);
+        }
+        waiting.put(key, info);
+        if (heldBack.add(key)) {
+            Tr.info(tc, "info.config.held.back.cohesion", getNodeNameForExceptions(info.configElement), info.configElement.getId());
+        }
+        if (startingUp) {
+            discardPersistedCopy(info);
+        }
+        return true;
+    }
+
+    /**
+     * Takes out the elements that were held back for their PID and whose PID has nothing unavailable
+     * any longer.
+     */
+    private List<ConfigurationInfo> releaseCohesionHeld() {
+        List<ConfigurationInfo> released = new ArrayList<ConfigurationInfo>();
+        for (Iterator<Map.Entry<String, Map<String, ConfigurationInfo>>> iter = heldForCohesion.entrySet().iterator(); iter.hasNext();) {
+            Map.Entry<String, Map<String, ConfigurationInfo>> entry = iter.next();
+            if (!unavailableByPid.containsKey(entry.getKey())) {
+                released.addAll(entry.getValue().values());
+                iter.remove();
+            }
+        }
+        return released;
+    }
+
+    /**
+     * The element may have a copy persisted from before it was held back. Do not let that stale copy
+     * be delivered while the element is held back.
+     */
+    private void discardPersistedCopy(ConfigurationInfo info) throws ConfigUpdateException {
+        try {
+            if (info.config.getReadOnlyProperties() != null) {
+                info.config.updateProperties(null);
+            }
+        } catch (IOException ioe) {
+            throw new ConfigUpdateException(ioe);
+        }
     }
 
     /**
@@ -187,14 +357,50 @@ class ConfigUpdater {
         return configElement.getNodeName();
     }
 
+    private String heldBackKey(ConfigElement configElement) {
+        return getNodeNameForExceptions(configElement) + '\u0000' + configElement.getId();
+    }
+
+    // VaultVariableEvaluationException is how an element is held back, which is a normal startup path
+    @FFDCIgnore(VaultVariableEvaluationException.class)
     private void updateConfiguration(ConfigurationInfo info, Collection<ConfigurationInfo> infos, boolean encourageUpdates) throws ConfigEvaluatorException, ConfigUpdateException {
 
         // evaluate the configuration and use MetaType to convert values into right types
-        EvaluationResult result = configEvaluator.evaluate(info.configElement, info.registryEntry);
+        EvaluationResult result;
+        try {
+            result = configEvaluator.evaluate(info.configElement, info.registryEntry);
+        } catch (VaultVariableEvaluationException e) {
+            if (!e.isUnavailable()) {
+                // The provider failed to resolve the variable, report it like any other evaluation error
+                throw e;
+            }
+            // No provider can supply the variable yet. Leave the element undelivered; the provider
+            // asks for a refresh when the variable becomes available.
+            if (heldBack.add(heldBackKey(info.configElement))) {
+                Tr.info(tc, "info.config.held.back", getNodeNameForExceptions(info.configElement), info.configElement.getId(), e.getVariableName());
+            }
+            if (info.registryEntry != null) {
+                // Make sure the rest of the PID waits too, in case the variable was not seen before evaluating
+                Set<String> keys = unavailableByPid.get(info.registryEntry.getPid());
+                if (keys == null) {
+                    keys = new HashSet<String>();
+                    unavailableByPid.put(info.registryEntry.getPid(), keys);
+                }
+                keys.add(heldBackKey(info.configElement));
+            }
+            if (startingUp) {
+                discardPersistedCopy(info);
+            }
+            return;
+        }
+        boolean wasHeldBack = heldBack.remove(heldBackKey(info.configElement));
         unresolvedReferences.addAll(result.getAllUnresolvedReferences());
 
         if (result.isValid()) {
             updateConfiguration(result, info, infos, encourageUpdates);
+            if (wasHeldBack) {
+                Tr.info(tc, "info.config.held.back.applied", getNodeNameForExceptions(info.configElement), info.configElement.getId());
+            }
         }
 
     }
@@ -244,6 +450,9 @@ class ConfigUpdater {
         }
 
         ExtendedConfiguration config = info.config;
+
+        // A configuration that contains a resolved ${vault::...} value must never reach the disk
+        config.setTransient(result.usesVaultVariable());
 
         // update configuration on disk
         config.setInOverridesFile(true);

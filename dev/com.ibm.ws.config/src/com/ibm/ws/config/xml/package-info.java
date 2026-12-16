@@ -12,7 +12,7 @@
  *******************************************************************************/
 
 @TraceOptions(traceGroup = ConfigAdminConstants.TR_GROUP, messageBundle = ConfigAdminConstants.NLS_PROPS)
-@org.osgi.annotation.versioning.Version("1.0")
+@org.osgi.annotation.versioning.Version("1.1")
 package com.ibm.ws.config.xml;
 
 import com.ibm.websphere.ras.annotation.TraceOptions;

@@ -502,6 +502,35 @@ warn.invalid.quiesce.timeout=CWWKG0111W: The {0} value that is specified for the
 warn.invalid.quiesce.timeout.explanation=The quiesceTimeout attribute specifies the time to wait for the server to quiesce during shutdown. Specify a positive integer followed by a unit of time, such as 30s, 1m, or 1m30s. If you omit a time unit, the server assumes seconds. The value must be at least 30 seconds. Values less than 30 seconds do not provide sufficient time for the server to complete in-flight requests and perform orderly shutdown operations.
 warn.invalid.quiesce.timeout.useraction=In the server.xml file, change the quiesceTimeout attribute on the server element to a duration value of 30 seconds or greater (for example, 30s, 45s, or 1m30s), or remove the attribute to use the default value of 30 seconds.
 
+info.config.held.back=CWWKG0112I: The {0} configuration element with ID {1} is not applied yet because it refers to the {2} variable, which is not available yet. The element is applied when the variable becomes available.
+info.config.held.back.explanation=The configuration element refers to a variable that is supplied by an optional feature, such as a vault feature. The variable is not available until that feature is started and, if required, has authenticated. The server does not apply the configuration element until the variable is available.
+info.config.held.back.useraction=No action is required if the feature that supplies the variable is configured and starts successfully. Otherwise, verify that the feature is enabled in the server.xml file and that its configuration is correct.
+
+info.config.held.back.applied=CWWKG0113I: The {0} configuration element with ID {1} is now applied because the variables that it refers to are available.
+info.config.held.back.applied.explanation=The configuration element was not applied earlier because it refers to a variable that was not available yet. The variable is now available, and the server applied the element.
+info.config.held.back.applied.useraction=No action is required.
+info.config.held.back.cohesion=CWWKG0114I: The {0} configuration element with ID {1} is not applied yet because another {0} configuration element refers to a variable that is not available yet. All {0} configuration elements are applied together when the variable becomes available.
+info.config.held.back.cohesion.explanation=When one configuration element refers to a variable that is supplied by an optional feature, such as a vault feature, the server holds back every configuration element of the same type so that they are applied as a unit.
+info.config.held.back.cohesion.useraction=No action is required if the feature that supplies the variable is configured and starts successfully. Otherwise, verify that the feature is enabled in the server.xml file and that its configuration is correct.
+
+error.vault.variable.restricted.element=CWWKG0115E: The {0} configuration element in the {1} configuration document refers to a vault variable. A vault variable cannot be used in this configuration element.
+error.vault.variable.restricted.element.explanation=Vault variables are resolved after the server starts. They cannot be used in the elements that the server reads while it starts, or in the elements that configure the vault itself, because those elements would depend on a value that is not available yet.
+error.vault.variable.restricted.element.useraction=Remove the vault variable from the configuration element. To use a vault variable in the server.xml file, define it in a variable element and refer to that variable from a different configuration element.
+
+error.vault.variable.in.id=CWWKG0116E: The ID attribute with value {2} of the {0} configuration element in the {1} configuration document refers to a vault variable. A vault variable cannot be used in an ID attribute.
+error.vault.variable.in.id.explanation=The ID attribute identifies a configuration element and must have a fixed value.
+error.vault.variable.in.id.useraction=Replace the ID attribute value with a fixed value.
+
+error.vault.variable.in.include=CWWKG0117E: The include location {0} in the {1} configuration document refers to a vault variable. A vault variable cannot be used in an include location.
+error.vault.variable.in.include.explanation=Include locations are resolved while the server reads its configuration, before vault variables are available.
+error.vault.variable.in.include.useraction=Replace the include location with a fixed value.
+
+error.vault.variable.external.source=CWWKG0118E: The {0} variable refers to a vault variable, but its value does not come from the server.xml file or an included configuration file. A vault variable can only be specified in the server.xml file or in an included configuration file.
+error.vault.variable.external.source.explanation=Variable source directory files, bootstrap properties, command line arguments, and environment variables must not contain vault variables.
+error.vault.variable.external.source.useraction=Remove the vault variable from the file, bootstrap property, command line argument, or environment variable. Define a variable element in the server.xml file instead.
+
+
+
 
 # Non-TR message
 error.invalidOCDRef=ERROR: Metatype PID [{0}] specifies non-existent object class definition ID [{1}]

@@ -102,6 +102,9 @@ class ExtendedConfigurationImpl implements ExtendedConfiguration {
 
     private volatile boolean sendEvents;
 
+    /** True if this configuration holds a value that must never be written to disk. */
+    private volatile boolean isTransient;
+
     /**
      * Constructor to create an instance of Configuration.
      *
@@ -640,6 +643,18 @@ class ExtendedConfigurationImpl implements ExtendedConfiguration {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    @Trivial
+    public void setTransient(boolean isTransient) {
+        this.isTransient = isTransient;
+    }
+
+    @Override
+    @Trivial
+    public boolean isTransient() {
+        return isTransient;
     }
 
     @Override

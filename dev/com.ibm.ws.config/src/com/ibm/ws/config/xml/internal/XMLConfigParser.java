@@ -50,6 +50,7 @@ import com.ibm.ws.config.xml.internal.MetaTypeRegistry.RegistryEntry;
 import com.ibm.ws.config.xml.internal.metatype.ExtendedObjectClassDefinition;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariable;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariableRegistry;
+import com.ibm.ws.config.xml.internal.variables.VaultVariableSupport;
 import com.ibm.ws.ffdc.annotation.FFDCIgnore;
 import com.ibm.ws.kernel.boot.internal.KernelUtils;
 import com.ibm.ws.kernel.service.util.DesignatedXMLInputFactory;
@@ -543,7 +544,15 @@ public class XMLConfigParser {
                     } else {
                         SimpleElement configElement = parseConfigElement(parser, name, config, docLocation, null, false);
                         configElement.setDocumentLocation(docLocation);
-                        config.addConfigElement(configElement);
+                        try {
+                            checkVaultVariableUsage(configElement, docLocation);
+                            config.addConfigElement(configElement);
+                        } catch (ConfigParserTolerableException e) {
+                            // The element is rejected. Keep parsing so that all errors are reported.
+                            if (savedConfigParserException == null) {
+                                savedConfigParserException = e;
+                            }
+                        }
                     }
                 }
             }
@@ -608,6 +617,9 @@ public class XMLConfigParser {
         if (includeAttributeValue == null) {
             Location l = parser.getLocation();
             logError(ThrowBehavior.ALWAYS_THROW_EXCEPTION, "error.include.location.not.specified", l.getLineNumber(), l.getSystemId());
+        }
+        if (VaultVariableSupport.containsVaultReference(includeAttributeValue)) {
+            logError(ThrowBehavior.ALWAYS_THROW_EXCEPTION, "error.vault.variable.in.include", includeAttributeValue, docLocation);
         }
 
         if (locationService != null) {
@@ -770,6 +782,36 @@ public class XMLConfigParser {
         }
 
         return new ConfigVariable(variableName, variableValue, variableDefault, behaviorStack.getLast(), docLocation, false);
+    }
+
+    /**
+     * Rejects a top level element that refers to a vault variable ({@code ${vault::...}}) where
+     * that is not allowed: in an element that the server reads before a provider can run, in an
+     * element that configures the provider, or in an {@code id} attribute. {@code <variable>} is
+     * the only element that may hold such a reference, and it is parsed elsewhere.
+     */
+    private void checkVaultVariableUsage(SimpleElement element, String docLocation) throws ConfigParserTolerableException {
+        if (VaultVariableSupport.isRestrictedElement(element.getNodeName()) && BaseConfiguration.containsVaultReference(element)) {
+            logError(ThrowBehavior.ALWAYS_THROW_EXCEPTION, "error.vault.variable.restricted.element", element.getNodeName(), docLocation);
+        }
+        checkVaultVariableInId(element, docLocation);
+    }
+
+    private void checkVaultVariableInId(ConfigElement element, String docLocation) throws ConfigParserTolerableException {
+        if (VaultVariableSupport.containsVaultReference(element.getId())) {
+            logError(ThrowBehavior.ALWAYS_THROW_EXCEPTION, "error.vault.variable.in.id", element.getNodeName(), docLocation, element.getId());
+        }
+        for (Object value : element.getAttributes().values()) {
+            if (value instanceof ConfigElement) {
+                checkVaultVariableInId((ConfigElement) value, docLocation);
+            } else if (value instanceof List) {
+                for (Object item : (List<?>) value) {
+                    if (item instanceof ConfigElement) {
+                        checkVaultVariableInId((ConfigElement) item, docLocation);
+                    }
+                }
+            }
+        }
     }
 
     @FFDCIgnore(XMLStreamException.class)

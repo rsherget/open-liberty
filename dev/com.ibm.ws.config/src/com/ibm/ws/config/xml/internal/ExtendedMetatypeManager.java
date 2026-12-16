@@ -133,6 +133,8 @@ class ExtendedMetatypeManager {
                     properties.put(XMLConfigConstants.CFG_CONFIG_INSTANCE_ID, config.getFullId().toString());
 
                     properties.remove(XMLConfigConstants.CFG_PARENT_PID);
+                    // A supertype copies the leaf's properties, so it must not be persisted either
+                    config.setTransient(leafTypeConfig.isTransient());
                     if (requiresUpdate(requireActualUpdate, config, properties)) {
                         //now update the config, without notifying anyone
                         config.updateProperties(properties);
