@@ -168,6 +168,18 @@ public class ConfigurationStorageHelperTest {
             return false;
         }
 
+        public boolean isTransient;
+
+        @Override
+        public void setTransient(boolean isTransient) {
+            this.isTransient = isTransient;
+        }
+
+        @Override
+        public boolean isTransient() {
+            return isTransient;
+        }
+
         @Override
         public Set<String> getUniqueVariables() {
             return uniqueVars;
@@ -317,6 +329,32 @@ public class ConfigurationStorageHelperTest {
             return (Integer) configuration.getProperties().get("test id");
         }
     };
+
+    @Test
+    public void testTransientConfigurationsAreNotStored() throws IOException {
+        File configFile = new File("build", "testTransientData");
+        List<TestConfiguration> configs = setupTestConfigurations(10, !USE_LONG_STRINGS);
+
+        // Every other configuration holds a value that must never reach the disk
+        List<TestConfiguration> expectedConfigs = new ArrayList<>();
+        for (int i = 0; i < configs.size(); i++) {
+            if (i % 2 == 0) {
+                configs.get(i).setTransient(true);
+            } else {
+                expectedConfigs.add(configs.get(i));
+            }
+        }
+
+        ConfigurationStorageHelper.store(configFile, configs);
+
+        Map<Integer, TestConfiguration> loadedConfigs = ConfigurationStorageHelper.load(configFile, STANDARD_CONSUMER);
+
+        assertEquals("Only the non-transient configurations should be stored.", expectedConfigs.size(), loadedConfigs.size());
+        for (TestConfiguration expected : expectedConfigs) {
+            Integer id = (Integer) expected.getProperties().get("test id");
+            assertTestConfigurationEquals(expected, loadedConfigs.get(id));
+        }
+    }
 
     protected void testMultiStore(boolean useLongStrings) throws IOException {
         File configFile = new File("build", "testData");

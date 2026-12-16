@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import com.ibm.websphere.ras.Tr;
 import com.ibm.websphere.ras.TraceComponent;
@@ -30,6 +31,7 @@ import com.ibm.ws.config.admin.ConfigID;
 import com.ibm.ws.config.xml.LibertyVariable;
 import com.ibm.ws.config.xml.internal.XMLConfigParser.MergeBehavior;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariable;
+import com.ibm.ws.config.xml.internal.variables.VaultVariableSupport;
 import com.ibm.wsspi.kernel.service.location.WsResource;
 
 class BaseConfiguration {
@@ -379,6 +381,88 @@ class BaseConfiguration {
 
     Map<ConfigID, List<SimpleElement>> defaultConfigurationFactories(String pid, String alias, String defaultId) {
         return Collections.emptyMap();
+    }
+
+    /**
+     * True if any element or variable refers to a vault variable such as
+     * {@code ${vault::...}}. Configuration like that is never persisted, so it has to be
+     * evaluated again on every server start.
+     */
+    boolean containsVaultReference() {
+        for (List<ConfigVariable> list : variables.values()) {
+            for (ConfigVariable variable : list) {
+                if (VaultVariableSupport.containsVaultReference(variable.getValue())
+                    || VaultVariableSupport.containsVaultReference(variable.getDefaultValue())) {
+                    return true;
+                }
+            }
+        }
+        for (ConfigurationList<SimpleElement> list : configurationMap.values()) {
+            for (SimpleElement element : list.collectElements(null)) {
+                if (containsVaultReference(element)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean containsVaultReference(ConfigElement element) {
+        final boolean[] found = new boolean[1];
+        visitStrings(element, new Consumer<String>() {
+            @Override
+            public void accept(String value) {
+                if (VaultVariableSupport.containsVaultReference(value)) {
+                    found[0] = true;
+                }
+            }
+        });
+        return found[0];
+    }
+
+    /**
+     * Every vault name ({@code vault::...}) that the element uses, whether written in the
+     * element itself or reached through the given variables.
+     *
+     * @param variables the variables defined in XML configuration
+     */
+    static Set<String> vaultNamesUsedBy(ConfigElement element, @Sensitive final Map<String, LibertyVariable> variables) {
+        final Set<String> names = new HashSet<String>();
+        final Set<String> visited = new HashSet<String>();
+        visitStrings(element, new Consumer<String>() {
+            @Override
+            public void accept(String value) {
+                VaultVariableSupport.collectVaultNames(value, variables, names, visited);
+            }
+        });
+        return names;
+    }
+
+    /** Passes every string of the element, its attributes, and its nested elements to the consumer. */
+    private static void visitStrings(ConfigElement element, Consumer<String> consumer) {
+        if (element.getElementValue() != null) {
+            consumer.accept(element.getElementValue());
+        }
+        for (Object value : element.getAttributes().values()) {
+            visitStrings(value, consumer);
+        }
+    }
+
+    private static void visitStrings(Object value, Consumer<String> consumer) {
+        if (value instanceof String) {
+            consumer.accept((String) value);
+        } else if (value instanceof ConfigElement) {
+            visitStrings((ConfigElement) value, consumer);
+        } else if (value instanceof ConfigElement.Reference) {
+            String id = ((ConfigElement.Reference) value).getId();
+            if (id != null) {
+                consumer.accept(id);
+            }
+        } else if (value instanceof List) {
+            for (Object item : (List<?>) value) {
+                visitStrings(item, consumer);
+            }
+        }
     }
 
     public void addVariable(@Sensitive ConfigVariable variable) {

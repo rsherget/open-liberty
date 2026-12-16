@@ -322,7 +322,7 @@ class ConfigEvaluator {
      * @return
      * @throws ConfigEvaluatorException
      */
-    @FFDCIgnore({ ConfigEvaluatorException.class, ConfigRetrieverException.class })
+    @FFDCIgnore({ ConfigEvaluatorException.class, ConfigRetrieverException.class, VaultVariableEvaluationException.class })
     Object evaluateMetaTypeAttribute(final String attributeName, final EvaluationContext context,
                                      final ExtendedAttributeDefinition attributeDef, final String flatPrefix,
                                      final boolean ignoreWarnings) throws ConfigEvaluatorException {
@@ -489,6 +489,9 @@ class ConfigEvaluator {
         if (rawValue != null) {
             try {
                 actualValue = evaluateMetaType(rawValue, attributeDef, context, ignoreWarnings);
+            } catch (VaultVariableEvaluationException dve) {
+                // Never fall back to a default value, the element is held back or rejected
+                throw dve;
             } catch (ConfigEvaluatorException iae) {
                 // try to fall-back to default value if validation of an option fails.
                 Object badValue = rawValue;
@@ -663,6 +666,9 @@ class ConfigEvaluator {
         context.addProcessed(elementName);
         EvaluationResult result = context.getEvaluationResult();
         EvaluationResult nestedResult = evaluate(nestedElement, nestedRegistryEntry, subPrefix, ignoreWarnings);
+        if (nestedResult.usesVaultVariable()) {
+            result.setUsesVaultVariable(true);
+        }
         if (nestedResult.isValid()) {
             i.incrementAndGet();
             Dictionary<String, Object> nestedProperties = nestedResult.getProperties();
@@ -1671,6 +1677,7 @@ class ConfigEvaluator {
         private Map<String, Object> variables;
         private String pid;
         private boolean valid = true;
+        private boolean usesVaultVariable;
         private final Set<UnresolvedPidType> unresolvedReferences = new HashSet<UnresolvedPidType>();
         private final RegistryEntry registryEntry;
 
@@ -1695,6 +1702,19 @@ class ConfigEvaluator {
                     return true;
             }
             return false;
+        }
+
+        /**
+         * True if a vault variable ({@code ${vault::...}}) was resolved while evaluating
+         * this element, including elements flattened into it. Such a result must not be
+         * persisted.
+         */
+        public boolean usesVaultVariable() {
+            return this.usesVaultVariable;
+        }
+
+        protected void setUsesVaultVariable(boolean b) {
+            this.usesVaultVariable = b;
         }
 
         /**

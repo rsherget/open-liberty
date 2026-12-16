@@ -19,17 +19,23 @@ import java.util.Set;
 import java.util.regex.Matcher;
 
 import com.ibm.websphere.config.ConfigEvaluatorException;
+import com.ibm.websphere.ras.Tr;
+import com.ibm.websphere.ras.TraceComponent;
 import com.ibm.websphere.ras.annotation.Sensitive;
+import com.ibm.ws.config.xml.VaultVariableException;
 import com.ibm.ws.config.xml.internal.EvaluationContext.NestedInfo;
 import com.ibm.ws.config.xml.internal.metatype.ExtendedAttributeDefinition;
 import com.ibm.ws.config.xml.internal.metatype.MetaTypeHelper;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariableRegistry;
+import com.ibm.ws.config.xml.internal.variables.VaultVariableSupport;
 import com.ibm.ws.ffdc.annotation.FFDCIgnore;
 
 /**
  *
  */
 public class VariableEvaluator {
+
+    private static final TraceComponent tc = Tr.register(VariableEvaluator.class, XMLConfigConstants.TR_GROUP, XMLConfigConstants.NLS_PROPS);
 
     private final ConfigVariableRegistry variableRegistry;
     private final StringUtils stringUtils = new StringUtils();
@@ -45,8 +51,15 @@ public class VariableEvaluator {
     }
 
     @Sensitive
-    private String lookupVariableFromRegistry(String variableName) {
-        return variableRegistry == null ? null : variableRegistry.lookupVariable(variableName);
+    private String lookupVariableFromRegistry(String variableName) throws ConfigEvaluatorException {
+        String value = variableRegistry == null ? null : variableRegistry.lookupVariable(variableName);
+        // A value defined in server.xml may refer to a vault variable. A value that comes from
+        // a variable source directory file, a bootstrap property, the command line or the
+        // environment may not.
+        if (value != null && VaultVariableSupport.containsVaultReference(value) && !variableRegistry.isDefinedInXmlConfig(variableName)) {
+            throw new ConfigEvaluatorException(Tr.formatMessage(tc, "error.vault.variable.external.source", variableName));
+        }
+        return value;
     }
 
     @Sensitive
@@ -56,6 +69,15 @@ public class VariableEvaluator {
         Matcher matcher = XMLConfigConstants.VAR_PATTERN.matcher(str);
         while (matcher.find()) {
             String var = matcher.group(1);
+
+            // ${vault::...} is never looked up as a normal variable or evaluated as an expression.
+            // The value is swapped in by the context after all resolution is done.
+            if (VaultVariableSupport.isVaultName(var)) {
+                String vault = resolveVault(var, context);
+                str = str.replace(matcher.group(0), context.vaultPlaceholder(vault));
+                matcher.reset(str);
+                continue;
+            }
 
             // Try to resolve the variable normally ( for ${var-Name} resolve var-Name }
             String rep = getProperty(var, context, ignoreWarnings, true);
@@ -99,6 +121,12 @@ public class VariableEvaluator {
     @Sensitive
     private Object getPropertyObject(String variable, EvaluationContext context, boolean ignoreWarnings, boolean useEnvironment) throws ConfigEvaluatorException {
         Object realValue = null;
+
+        // Reached for ${list(vault::...)}; plain references are handled in resolveVariables.
+        // Not cached in the context and never registered as a defined variable.
+        if (VaultVariableSupport.isVaultName(variable)) {
+            return resolveVault(variable, context);
+        }
 
         // checked if we already looked up the value
         if (context.containsValue(variable)) {
@@ -166,6 +194,9 @@ public class VariableEvaluator {
                             if (!context.isProcessed(entry.getKey()) && entry.getValue().isFlat()) {
                                 try {
                                     configEvaluator.evaluateMetaTypeAttribute(entry.getKey(), context, entry.getValue(), "", true);
+                                } catch (VaultVariableEvaluationException ex) {
+                                    // Must not be lost, the element is held back or rejected
+                                    throw ex;
                                 } catch (ConfigEvaluatorException ex) {
                                     // Ignore -- errors should be generated during main line processing
                                 }
@@ -181,8 +212,13 @@ public class VariableEvaluator {
                 // Try to get an environment variable ( env.MYVAR )
                 if (realValue == null && useEnvironment && variableRegistry != null) {
                     realValue = variableRegistry.lookupVariableFromAdditionalSources(variable);
-                    if (realValue != null)
+                    if (realValue != null) {
+                        if (VaultVariableSupport.containsVaultReference((String) realValue)) {
+                            // Environment variables are never XML configuration
+                            throw new ConfigEvaluatorException(Tr.formatMessage(tc, "error.vault.variable.external.source", variable));
+                        }
                         context.addDefinedVariable(variable, realValue);
+                    }
                 }
 
                 // Try to get a default value (<variable name="var" default="defaultValue"/>)
@@ -214,6 +250,49 @@ public class VariableEvaluator {
     }
 
     /**
+     * Resolves a vault variable through the registered providers.
+     *
+     * @throws VaultVariableEvaluationException if no provider has the variable yet (the
+     *                                                 element is held back) or the provider failed to resolve it.
+     *                                                 The exception message never contains a value.
+     */
+    @Sensitive
+    private String resolveVault(String variable, EvaluationContext context) throws ConfigEvaluatorException {
+        // The parser rejects direct references in these elements. This catches the ones that arrive
+        // through a variable, and is an error rather than something to wait for.
+        checkVaultAllowed(context);
+
+        VaultVariableSupport support = variableRegistry == null ? null : variableRegistry.getVaultVariableSupport();
+        if (support == null || !support.isAvailable(variable)) {
+            throw new VaultVariableEvaluationException("The variable " + variable + " is not available yet", variable, true, null);
+        }
+        try {
+            String value = support.resolve(variable);
+            if (value == null) {
+                throw new VaultVariableEvaluationException("The variable " + variable + " resolved to no value", variable, false, null);
+            }
+            // The configuration that uses this value must never be persisted
+            context.setUsesVaultVariable();
+            return value;
+        } catch (VaultVariableException e) {
+            throw new VaultVariableEvaluationException("The variable " + variable + " could not be resolved: " + e.getMessage(), variable, false, e);
+        }
+    }
+
+    private void checkVaultAllowed(EvaluationContext context) throws VaultVariableEvaluationException {
+        ConfigElement element = context.getConfigElement();
+        if (element == null) {
+            return;
+        }
+        String nodeName = element.getNodeName();
+        String alias = context.getEvaluationResult().getRegistryEntry() == null ? null : context.getEvaluationResult().getRegistryEntry().getAlias();
+        if (VaultVariableSupport.isRestrictedElement(nodeName) || VaultVariableSupport.isRestrictedElement(alias)) {
+            String name = alias != null ? alias : nodeName;
+            throw new VaultVariableEvaluationException(Tr.formatMessage(tc, "error.vault.variable.restricted.element", name, element.getDocumentLocation()), null, false, null);
+        }
+    }
+
+    /**
      * Attempt to evaluate a variable expression.
      *
      * @param expr    the expression string (for example, "x+0")
@@ -221,7 +300,7 @@ public class VariableEvaluator {
      * @return the result, or null if evaluation fails
      */
     @FFDCIgnore({ NumberFormatException.class, ArithmeticException.class, ConfigEvaluatorException.class })
-    private String tryEvaluateExpression(String expr, final EvaluationContext context, final boolean ignoreWarnings) {
+    private String tryEvaluateExpression(String expr, final EvaluationContext context, final boolean ignoreWarnings) throws VaultVariableEvaluationException {
         try {
             return new ConfigExpressionEvaluator() {
 
@@ -240,6 +319,8 @@ public class VariableEvaluator {
             // ${0+string}, or a number that exceeds MAX_LONG.
         } catch (ArithmeticException e) {
             // ${x/0}
+        } catch (VaultVariableEvaluationException e) {
+            throw e;
         } catch (ConfigEvaluatorException e) {
             // If getPropertyObject fails
         }

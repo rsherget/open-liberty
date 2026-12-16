@@ -261,6 +261,11 @@ public class ConfigurationStorageHelper {
     private static ConfigurationStorageHelper newWriteHelper(ExtendedConfiguration config) {
         // Guard against non-valid configurations:
         // Those with null read-only properties and those which are deleted.
+        // Transient configurations hold values that must never reach the disk.
+
+        if (config.isTransient()) {
+            return null;
+        }
 
         try {
             Dictionary<String, ?> readOnlyProps = config.getReadOnlyProperties();

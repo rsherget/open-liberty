@@ -85,6 +85,9 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
 
     private final StringUtils stringUtils = new StringUtils();
 
+    // providers of ${vault::...} style variables; their values are never stored in this registry
+    private final VaultVariableSupport vaultVariableSupport = new VaultVariableSupport();
+
     // variables defined on the files system in $VARIABLE_SOURCE_DIRS
     private final HashMap<String, FileSystemVariable> fileSystemVariables;
 
@@ -373,6 +376,24 @@ public class ConfigVariableRegistry implements VariableRegistry, ConfigVariables
     @Sensitive
     public Map<String, LibertyVariable> getConfigVariables() {
         return this.configVariables;
+    }
+
+    public VaultVariableSupport getVaultVariableSupport() {
+        return vaultVariableSupport;
+    }
+
+    /**
+     * True if the value of the variable is defined in server.xml, an included document, or a
+     * bundle default configuration. A command line argument of the same name overrides all of
+     * these, so it makes the answer false.
+     */
+    public boolean isDefinedInXmlConfig(String variableName) {
+        for (CommandLineVariable clv : commandLineVariables) {
+            if (clv.getName().equals(variableName)) {
+                return false;
+            }
+        }
+        return configVariables.containsKey(variableName) || defaultConfigVariables.containsKey(variableName);
     }
 
     @Sensitive

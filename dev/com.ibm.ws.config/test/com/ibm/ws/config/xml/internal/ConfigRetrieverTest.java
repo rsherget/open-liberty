@@ -428,6 +428,16 @@ public class ConfigRetrieverTest {
             return false;
         }
 
+        @Override
+        public void setTransient(boolean isTransient) {
+            // not used
+        }
+
+        @Override
+        public boolean isTransient() {
+            return false;
+        }
+
         /*
          * (non-Javadoc)
          *

@@ -381,7 +381,12 @@ class ChangeHandler {
 
     public void updateAtStartup(ServerConfiguration serverConfiguration) throws ConfigUpdateException {
         List<ConfigurationInfo> infos = getConfigurationsToPopulate(serverConfiguration);
-        configUpdater.update(true, infos);
+        configUpdater.setStartingUp(true);
+        try {
+            configUpdater.update(true, infos);
+        } finally {
+            configUpdater.setStartingUp(false);
+        }
     }
 
     /**

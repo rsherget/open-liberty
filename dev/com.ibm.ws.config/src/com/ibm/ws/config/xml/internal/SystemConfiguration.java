@@ -34,8 +34,11 @@ import com.ibm.websphere.config.WSConfigurationHelper;
 import com.ibm.websphere.ras.Tr;
 import com.ibm.websphere.ras.TraceComponent;
 import com.ibm.ws.config.admin.SystemConfigSupport;
+import com.ibm.ws.config.xml.VaultVariableProvider;
+import com.ibm.ws.config.xml.VaultVariableRefresher;
 import com.ibm.ws.config.xml.internal.ConfigComparator.DeltaType;
 import com.ibm.ws.config.xml.internal.variables.ConfigVariableRegistry;
+import com.ibm.ws.config.xml.internal.variables.VaultVariableSupport;
 import com.ibm.ws.kernel.LibertyProcess;
 import com.ibm.wsspi.kernel.service.location.VariableRegistry;
 import com.ibm.wsspi.kernel.service.location.WsLocationAdmin;
@@ -50,6 +53,7 @@ import io.openliberty.checkpoint.spi.CheckpointHook;
 class SystemConfiguration implements CheckpointHook {
     static final TraceComponent tc = Tr.register(SystemConfiguration.class, XMLConfigConstants.TR_GROUP, XMLConfigConstants.NLS_PROPS);
 
+    private final BundleContext bundleContext;
     private final ServerXMLConfiguration serverXMLConfig;
     private final ConfigVariableRegistry variableRegistry;
     private final DefaultConfiguration defaultConfiguration;
@@ -73,6 +77,11 @@ class SystemConfiguration implements CheckpointHook {
     /** Tracker for metatype registry service */
     private ServiceTracker<MetaTypeRegistry, MetaTypeRegistry> metatypeRegistryTracker = null;
 
+    /** Tracker for providers of vault variables such as ${vault::...} */
+    private ServiceTracker<VaultVariableProvider, VaultVariableProvider> vaultProviderTracker = null;
+
+    private volatile ServiceRegistration<VaultVariableRefresher> vaultRefresherRegistration;
+
     private final ServiceRegistration<WSConfigurationHelper> wsConfigurationHelperRegistration;
 
     private final ServiceRegistration<CheckpointHook> checkpointHookRegistration;
@@ -81,6 +90,7 @@ class SystemConfiguration implements CheckpointHook {
                         SystemConfigSupport caSupport,
                         ConfigurationAdmin configAdmin) {
 
+        this.bundleContext = bc;
         locationTracker = new ServiceTracker<WsLocationAdmin, WsLocationAdmin>(bc, WsLocationAdmin.class.getName(), null);
         locationTracker.open();
 
@@ -138,6 +148,27 @@ class SystemConfiguration implements CheckpointHook {
         this.configRefresher = new ConfigRefresher(bc, changeHandler, serverXMLConfig, variableRegistry);
 
         extendedMetatypeManager.init();
+
+        // Track providers of vault variables. Opened before start() so a provider that is
+        // already present is seen by the first evaluation.
+        final VaultVariableSupport vaultSupport = variableRegistry.getVaultVariableSupport();
+        vaultProviderTracker = new ServiceTracker<VaultVariableProvider, VaultVariableProvider>(bc, VaultVariableProvider.class, null) {
+            @Override
+            public VaultVariableProvider addingService(ServiceReference<VaultVariableProvider> reference) {
+                VaultVariableProvider provider = super.addingService(reference);
+                if (provider != null) {
+                    vaultSupport.addProvider(provider);
+                }
+                return provider;
+            }
+
+            @Override
+            public void removedService(ServiceReference<VaultVariableProvider> reference, VaultVariableProvider provider) {
+                vaultSupport.removeProvider(provider);
+                super.removedService(reference, provider);
+            }
+        };
+        vaultProviderTracker.open();
 
         // Create and register WSConfigurationHelper
         WSConfigurationHelper wsConfigHelper = new WSConfigurationHelperImpl(metatypeRegistry, ce, bundleProcessor);
@@ -200,7 +231,11 @@ class SystemConfiguration implements CheckpointHook {
             serverXMLConfig.loadInitialConfiguration(variableRegistry);
         }
 
-        if (serverXMLConfig.isModified() || !variableRegistry.variablesChanged().isEmpty()) {
+        // Configuration that refers to ${vault::...} is never persisted, so it has to be evaluated on every start
+        ServerConfiguration loaded = serverXMLConfig.getConfiguration();
+        boolean hasVaultReferences = loaded != null && loaded.containsVaultReference();
+
+        if (serverXMLConfig.isModified() || hasVaultReferences || !variableRegistry.variablesChanged().isEmpty()) {
             variableRegistry.clearVariableCache();
             changeHandler.updateAtStartup(serverXMLConfig.getConfiguration());
             serverXMLConfig.setConfigReadTime();
@@ -208,6 +243,25 @@ class SystemConfiguration implements CheckpointHook {
         } else {
             bundleProcessor.startProcessor(false);
         }
+
+        registerVaultVariableRefresher();
+    }
+
+    /**
+     * Publishes the {@link VaultVariableRefresher} once startup evaluation is done. A provider
+     * that binds it refreshes every name that was unavailable until now.
+     */
+    private void registerVaultVariableRefresher() {
+        VaultVariableRefresher refresher = new VaultVariableRefresher() {
+            @Override
+            public void refresh(Collection<String> variableNames) {
+                if (variableNames == null || variableNames.isEmpty()) {
+                    return;
+                }
+                configRefresher.variableRefresh(VaultVariableSupport.buildDelta(variableNames, variableRegistry.getConfigVariables()));
+            }
+        };
+        vaultRefresherRegistration = bundleContext.registerService(VaultVariableRefresher.class, refresher, null);
     }
 
     void stop() {
@@ -220,6 +274,14 @@ class SystemConfiguration implements CheckpointHook {
         }
         if (checkpointHookRegistration != null) {
             checkpointHookRegistration.unregister();
+        }
+        if (vaultRefresherRegistration != null) {
+            vaultRefresherRegistration.unregister();
+            vaultRefresherRegistration = null;
+        }
+        if (vaultProviderTracker != null) {
+            vaultProviderTracker.close();
+            vaultProviderTracker = null;
         }
 
         // close trackers
